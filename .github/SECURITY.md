@@ -2,4 +2,6 @@
 
 ## Reporting a Vulnerability
 
-Please e-mail any vulnerability related discoveries, feedback or otherwise to rob.bast@gmail.com. In case of sensitive content, my PGP key can be found on https://robbast.nl
+Please report security vulnerabilities privately through GitHub's
+[private vulnerability reporting](https://github.com/composer/satis/security/advisories/new). If you cannot use it,
+email rob.bast@gmail.com instead.

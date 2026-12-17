@@ -14,7 +14,11 @@ declare(strict_types=1);
 namespace Composer\Satis\PackageSelection;
 
 use Composer\Composer;
+use Composer\DependencyResolver\Pool;
+use Composer\IO\IOInterface;
+use Composer\IO\NullIO;
 use Composer\Json\JsonFile;
+use Composer\MetadataMinifier\MetadataMinifier;
 use Composer\Package\AliasPackage;
 use Composer\Package\BasePackage;
 use Composer\Package\CompletePackage;
@@ -24,11 +28,17 @@ use Composer\Package\PackageInterface;
 use Composer\Package\Version\VersionSelector;
 use Composer\PartialComposer;
 use Composer\Repository\ArrayRepository;
+use Composer\Repository\ArtifactRepository;
 use Composer\Repository\ComposerRepository;
 use Composer\Repository\ConfigurableRepositoryInterface;
+use Composer\Repository\PackageRepository;
+use Composer\Repository\PathRepository;
 use Composer\Repository\PlatformRepository;
 use Composer\Repository\RepositoryInterface;
 use Composer\Repository\RepositorySet;
+use Composer\Repository\VcsRepository;
+use Composer\Satis\Builder\PackagesBuilder;
+use Composer\Satis\SkipsErrors;
 use Composer\Semver\Constraint\MatchAllConstraint;
 use Composer\Semver\VersionParser;
 use Composer\Util\Filesystem;
@@ -36,6 +46,8 @@ use Symfony\Component\Console\Output\OutputInterface;
 
 class PackageSelection
 {
+    use SkipsErrors;
+
     /** The output Interface. */
     protected OutputInterface $output;
 
@@ -63,8 +75,17 @@ class PackageSelection
     /** only resolve best candidates in dependencies */
     private bool $onlyBestCandidates;
 
+    /** @var array<string, string|false> Platform overrides from config.platform, used to pick best candidates. */
+    private array $platformOverrides = [];
+
     /** Filter dependencies if true. */
     private bool $requireDependencyFilter;
+
+    /** Skips tags of VCS repositories not matching the required constraint if true. */
+    private bool $filterTagsByRequire;
+
+    /** Passed to the VCS repositories rebuilt for the tag filter. */
+    private IOInterface $io;
 
     /**
      * Minimum stability accepted for Packages in the list.
@@ -94,6 +115,9 @@ class PackageSelection
     /** @var string[] A list of packages marked as abandoned */
     private array $abandoned = [];
 
+    /** @var list<string> Root requirements ("name constraint") that matched no package */
+    private array $unmatchedRootRequirements = [];
+
     /** @var string[] A list of blacklisted package/constraints. */
     private array $blacklist = [];
 
@@ -114,10 +138,13 @@ class PackageSelection
 
     /**
      * @param array<string, mixed> $config
+     * @param IOInterface|null     $io     Holds the credentials of private VCS repositories rebuilt for the tag filter,
+     *                                     which fail to authenticate with the default NullIO
      */
-    public function __construct(OutputInterface $output, string $outputDir, array $config, bool $skipErrors)
+    public function __construct(OutputInterface $output, string $outputDir, array $config, bool $skipErrors, ?IOInterface $io = null)
     {
         $this->output = $output;
+        $this->io = $io ?? new NullIO();
         $this->skipErrors = $skipErrors;
         $this->filename = $outputDir . '/packages.json';
         $this->repositories = $config['repositories'] ?? [];
@@ -162,6 +189,20 @@ class PackageSelection
     }
 
     /**
+     * Root requirements that matched no package during select(), as "name constraint".
+     *
+     * Only the "require" entries of the config count: platform requirements are left out, as Satis never selects
+     * platform packages, and so is everything with require-all or while a repositories filter is active, as the
+     * requirements served by the other repositories never match.
+     *
+     * @return list<string>
+     */
+    public function getUnmatchedRootRequirements(): array
+    {
+        return $this->unmatchedRootRequirements;
+    }
+
+    /**
      * @throws \InvalidArgumentException
      * @throws \Exception
      *
@@ -182,7 +223,7 @@ class PackageSelection
             $repos = $this->filterRepositories($repos);
 
             if (0 === count($repos)) {
-                throw new \InvalidArgumentException(sprintf('Specified repository URL(s) "%s" do not exist.', implode('", "', $this->repositoriesFilter)));
+                throw new \InvalidArgumentException(sprintf('Specified repository URL(s) "%s" do not exist.', implode('", "', $this->repositoriesFilter ?? [])));
             }
         } else {
             // Only use repos explicitly activated in satis config if no further filter given
@@ -205,7 +246,7 @@ class PackageSelection
                             continue;
                         }
                         // Treat any combination of missing or present trailing slash as equal
-                        if (rtrim($config['url'], '/') == rtrim($satisRepo['url'], '/')) {
+                        if (rtrim($config['url'], '/') === rtrim($satisRepo['url'], '/')) {
                             $repos[] = $repo;
                         }
                     }
@@ -217,12 +258,22 @@ class PackageSelection
             }
         }
 
-        if ($this->hasFilterForPackages()) {
-            $repos = $this->filterPackages($repos);
+        $reposDroppedByPackagesFilter = [];
 
-            if (0 === count($repos)) {
+        if ($this->hasFilterForPackages()) {
+            $filteredRepos = $this->filterPackages($repos);
+
+            if (0 === count($filteredRepos)) {
                 throw new \InvalidArgumentException(sprintf('Could not find any repositories config with "name" matching your package(s) filter: %s', implode(', ', $this->packagesFilter)));
             }
+
+            $reposDroppedByPackagesFilter = array_filter($repos, static fn (RepositoryInterface|ConfigurableRepositoryInterface $repo): bool => !in_array($repo, $filteredRepos, true));
+            $repos = $filteredRepos;
+        }
+
+        // Dependencies may require versions outside the constraints of the root package
+        if ($this->filterTagsByRequire && !$this->requireAll && !$this->requireDependencies && !$this->requireDevDependencies) {
+            $repos = $this->filterVcsTagsByRequire($repos, $composer, $verbose);
         }
 
         $repositorySet = new RepositorySet($this->minimumStability, $stabilityFlags);
@@ -249,6 +300,9 @@ class PackageSelection
                 );
             }
 
+            // the packages filter picks what to request, not who may answer a dependency
+            $this->addRepositories($repositorySet, $reposDroppedByPackagesFilter);
+
             // additional repositories for dependencies
             if (!$this->hasRepositoriesFilter() || true !== $this->repositoryFilterDep) {
                 $this->addRepositories($repositorySet, $this->getDepRepos($composer));
@@ -260,7 +314,7 @@ class PackageSelection
 
         $this->setSelectedAsAbandoned();
 
-        $this->pruneBlacklisted($repositorySet, $verbose);
+        $this->pruneBlacklisted($verbose);
         $this->pruneByType($verbose);
 
         ksort($this->selected, SORT_STRING);
@@ -333,30 +387,78 @@ class PackageSelection
                 continue;
             }
 
-            $includedPackages = $includedConfig['packages'];
+            $packages = $this->loadPackages($loader, $includedConfig['packages'], $packages);
+        }
 
-            foreach ($includedPackages as $name => $versions) {
-                if (!is_array($versions)) {
+        // Without includes or providers, the packages are only in the Composer 2 metadata
+        if (0 === count($includes) && isset($rootConfig['metadata-url'], $rootConfig['available-packages']) && is_array($rootConfig['available-packages'])) {
+            foreach ($rootConfig['available-packages'] as $name) {
+                if (!is_string($name) || in_array($name, $this->packagesFilter, true)) {
                     continue;
                 }
 
-                foreach ($versions as $package) {
-                    if (!is_array($package)) {
+                foreach ([$name, $name . '~dev'] as $file) {
+                    $metadataJsonFile = new JsonFile($dirname . '/' . str_replace('%package%', $file, PackagesBuilder::METADATA_URL));
+
+                    if (!$metadataJsonFile->exists()) {
+                        $this->output->writeln(sprintf(
+                            '<error>File \'%s\' does not exist, package %s is listed in "available-packages" in \'%s\'</error>',
+                            $metadataJsonFile->getPath(),
+                            $name,
+                            $rootJsonFile->getPath()
+                        ));
+
                         continue;
                     }
 
-                    if (isset($package['name']) && in_array($package['name'], $this->packagesFilter, true)) {
+                    $metadata = $metadataJsonFile->read();
+
+                    if (!isset($metadata['packages'][$name]) || !is_array($metadata['packages'][$name])) {
                         continue;
                     }
 
-                    $package = $loader->load($package);
-
-                    if ($package instanceof AliasPackage) {
-                        $package = $package->getAliasOf();
+                    $versions = $metadata['packages'][$name];
+                    if (PackagesBuilder::MINIFY_ALGORITHM_V2 === ($metadata['minified'] ?? null)) {
+                        $versions = MetadataMinifier::expand(array_values($versions));
                     }
 
-                    $packages[$package->getUniqueName()] = $package;
+                    $packages = $this->loadPackages($loader, [$name => $versions], $packages);
                 }
+            }
+        }
+
+        return $packages;
+    }
+
+    /**
+     * @param array<mixed> $packagesByName The dumped versions of each package, by package name
+     * @param PackageInterface[] $packages The packages loaded so far
+     *
+     * @return PackageInterface[]
+     */
+    private function loadPackages(ArrayLoader $loader, array $packagesByName, array $packages): array
+    {
+        foreach ($packagesByName as $versions) {
+            if (!is_array($versions)) {
+                continue;
+            }
+
+            foreach ($versions as $package) {
+                if (!is_array($package)) {
+                    continue;
+                }
+
+                if (isset($package['name']) && in_array($package['name'], $this->packagesFilter, true)) {
+                    continue;
+                }
+
+                $package = $loader->load($package);
+
+                if ($package instanceof AliasPackage) {
+                    $package = $package->getAliasOf();
+                }
+
+                $packages[$package->getUniqueName()] = $package;
             }
         }
 
@@ -375,7 +477,9 @@ class PackageSelection
         $this->requireDevDependencies = isset($config['require-dev-dependencies']) && true === $config['require-dev-dependencies'];
         $this->onlyDependencies = isset($config['only-dependencies']) && true === $config['only-dependencies'];
         $this->onlyBestCandidates = isset($config['only-best-candidates']) && true === $config['only-best-candidates'];
+        $this->platformOverrides = $config['config']['platform'] ?? [];
         $this->requireDependencyFilter = (bool) ($config['require-dependency-filter'] ?? true);
+        $this->filterTagsByRequire = isset($config['filter-tags-by-require']) && true === $config['filter-tags-by-require'];
 
         if (!$this->requireAll && !isset($config['require'])) {
             $this->output->writeln('No explicit requires defined, enabling require-all');
@@ -431,12 +535,18 @@ class PackageSelection
                 continue;
             }
 
-            @list($host, $mask) = explode('/', $entry, 2);
-            $host = @inet_pton($host);
+            $parts = explode('/', $entry, 2);
+            $host = @inet_pton($parts[0]);
+            $mask = $parts[1] ?? null;
 
-            /** @var string|null $mask */
-            if (false === $host || (int) $mask != $mask) {
-                $this->output->writeln(sprintf('<error>Invalid subnet "%s"</error>', $entry));
+            if (false === $host) {
+                $this->output->writeln(sprintf('<error>Host syntactically invalid "%s"</error>', $entry));
+                continue;
+            }
+
+            // casting to int and back to string to check if mask is a pure number
+            if (null !== $mask && (string) (int) $mask !== $mask) {
+                $this->output->writeln(sprintf('<error>Invalid subnet mask "%s"</error>', $entry));
                 continue;
             }
 
@@ -600,13 +710,60 @@ class PackageSelection
                     $repositorySet->addRepository($repository);
                 }
             } catch (\Exception $exception) {
-                if (!$this->skipErrors) {
-                    throw $exception;
-                }
-
-                $this->output->writeln(sprintf("<error>Skipping Exception '%s'.</error>", $exception->getMessage()));
+                $this->skipError($exception);
             }
         }
+    }
+
+    /**
+     * Lets VCS repositories of required packages skip tags outside the required constraint, before their composer.json
+     * is read.
+     *
+     * The repositories are rebuilt, as a VcsRepository takes its version cache in the constructor only and the
+     * RepositoryManager cannot pass one. This is cheap, as a VcsRepository reads nothing before its packages are
+     * requested. Repositories wrapped by a FilterRepository (only, exclude, canonical) are left as they are.
+     *
+     * @param array<RepositoryInterface|ConfigurableRepositoryInterface> $repositories
+     *
+     * @return array<RepositoryInterface|ConfigurableRepositoryInterface>
+     */
+    private function filterVcsTagsByRequire(array $repositories, PartialComposer $composer, bool $verbose): array
+    {
+        $rootPackage = $composer->getPackage();
+        $requires = $rootPackage->getRequires();
+        $aliasedPackages = array_column($rootPackage->getAliases(), 'package');
+        $loop = $composer->getLoop();
+
+        foreach ($repositories as $index => $repository) {
+            if (VcsRepository::class !== $repository::class) {
+                continue;
+            }
+
+            /** @var array{url: string, type?: string, name?: mixed} $repoConfig The constructor requires and expands the url */
+            $repoConfig = $repository->getRepoConfig();
+            $name = is_string($repoConfig['name'] ?? null) ? strtolower($repoConfig['name']) : null;
+            // Inline aliases make versions outside the constraint selectable
+            if (null === $name || !isset($requires[$name]) || in_array($name, $aliasedPackages, true)) {
+                continue;
+            }
+
+            $repositories[$index] = new RequireConstraintVcsRepository(
+                $repoConfig,
+                $name,
+                $requires[$name]->getConstraint(),
+                $this->io,
+                $composer->getConfig(),
+                $loop->getHttpDownloader(),
+                $composer->getEventDispatcher(),
+                $loop->getProcessExecutor(),
+            );
+
+            if ($verbose) {
+                $this->output->writeln(sprintf('<info>Skipping tags of repository %s not matching %s, if its default branch declares the package</info>', $name, $requires[$name]->getPrettyConstraint()));
+            }
+        }
+
+        return $repositories;
     }
 
     private function setSelectedAsAbandoned(): void
@@ -624,28 +781,50 @@ class PackageSelection
      *
      * @return PackageInterface[]
      */
-    private function pruneBlacklisted(RepositorySet $repositorySet, bool $verbose): array
+    private function pruneBlacklisted(bool $verbose): array
     {
         $blacklisted = [];
         if ($this->hasBlacklist()) {
             $parser = new VersionParser();
-            $pool = $repositorySet->createPoolWithAllPackages();
+            // Pool::match() only inspects the candidate package itself, so an
+            // empty pool suffices; loading all packages would fail on composer
+            // repositories using providers (which can not list their packages)
+            $pool = new Pool();
             /** @var BasePackage $package */
             foreach ($this->selected as $selectedKey => $package) {
-                foreach ($this->blacklist as $blacklistName => $blacklistConstraint) {
-                    $constraint = $parser->parseConstraints($blacklistConstraint);
-                    if ($pool->match($package, $blacklistName, $constraint)) {
-                        if ($verbose) {
-                            $this->output->writeln('Blacklisted ' . $package->getPrettyName() . ' (' . $package->getPrettyVersion() . ')');
-                        }
-                        $blacklisted[$selectedKey] = $package;
-                        unset($this->selected[$selectedKey]);
+                if ($this->isPackageBlacklisted($package, $pool, $parser)) {
+                    if ($verbose) {
+                        $this->output->writeln('Blacklisted ' . $package->getPrettyName() . ' (' . $package->getPrettyVersion() . ')');
                     }
+                    $blacklisted[$selectedKey] = $package;
+                    unset($this->selected[$selectedKey]);
                 }
             }
         }
 
         return $blacklisted;
+    }
+
+    /**
+     * Whether a package found for a link is blacklisted, as the package it aliases if it is an alias.
+     */
+    private function isMatchBlacklisted(PackageInterface $match, Pool $pool, VersionParser $parser): bool
+    {
+        $package = $match instanceof AliasPackage ? $match->getAliasOf() : $match;
+
+        return $package instanceof BasePackage && $this->isPackageBlacklisted($package, $pool, $parser);
+    }
+
+    private function isPackageBlacklisted(BasePackage $package, Pool $pool, VersionParser $parser): bool
+    {
+        foreach ($this->blacklist as $blacklistName => $blacklistConstraint) {
+            $constraint = $parser->parseConstraints($blacklistConstraint);
+            if ($pool->match($package, $blacklistName, $constraint)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -733,11 +912,7 @@ class PackageSelection
                     continue;
                 }
             } catch (\Exception $exception) {
-                if (!$this->skipErrors) {
-                    throw $exception;
-                }
-
-                $this->output->writeln(sprintf("<error>Skipping Exception '%s'.</error>", $exception->getMessage()));
+                $this->skipError($exception);
                 continue;
             }
 
@@ -769,6 +944,17 @@ class PackageSelection
     private function selectLinks(RepositorySet $repositorySet, array $links, bool $isRoot, bool $verbose): array
     {
         $depsLinks = $isRoot ? [] : $links;
+        $poolsByName = [];
+        $blacklistPool = $this->hasBlacklist() ? new Pool() : null;
+        $versionParser = new VersionParser();
+        $selector = null;
+        if (!$isRoot && $this->onlyBestCandidates) {
+            // without config.platform, skip platform filtering rather than use the build host's platform
+            $selector = new VersionSelector(
+                $repositorySet,
+                [] !== $this->platformOverrides ? new PlatformRepository([], $this->platformOverrides) : null,
+            );
+        }
 
         reset($links);
 
@@ -779,17 +965,47 @@ class PackageSelection
                 $matches = [$link];
             } elseif (false !== $link && is_a($link, Link::class)) {
                 $name = $link->getTarget();
-                if (!$isRoot && $this->onlyBestCandidates) {
-                    $selector = new VersionSelector($repositorySet);
-                    $match = $selector->findBestCandidate($name, $link->getConstraint()->getPrettyString());
-                    $matches = false !== $match ? [$match] : [];
-                } elseif (PlatformRepository::isPlatformPackage($name)) {
-                } else {
-                    $matches = $repositorySet->createPoolForPackage($link->getTarget())->whatProvides($name, $link->getConstraint());
+                try {
+                    if (null !== $selector) {
+                        $constraint = $link->getConstraint()->getPrettyString();
+                        $match = $selector->findBestCandidate($name, $constraint);
+                        // fall back to the best candidate that is not blacklisted, by excluding all blacklisted
+                        // candidates from every alternative of the constraint at once
+                        if (false !== $match && null !== $blacklistPool && $this->isMatchBlacklisted($match, $blacklistPool, $versionParser)) {
+                            $poolsByName[$name] ??= $repositorySet->createPoolForPackage($name);
+                            $excludedVersions = [];
+                            foreach ([$match, ...$poolsByName[$name]->whatProvides($name, $link->getConstraint())] as $candidate) {
+                                if ($candidate->getName() === $name && !isset($excludedVersions[$candidate->getVersion()]) && $this->isMatchBlacklisted($candidate, $blacklistPool, $versionParser)) {
+                                    if ($verbose) {
+                                        $this->output->writeln('Blacklisted ' . $candidate->getPrettyName() . ' (' . $candidate->getPrettyVersion() . ')');
+                                    }
+                                    $excludedVersions[$candidate->getVersion()] = true;
+                                }
+                            }
+                            $exclusion = ' !=' . implode(' !=', array_keys($excludedVersions));
+                            $constraint = preg_replace('{\s*\|\|?\s*}', $exclusion . ' || ', trim($constraint)) . $exclusion;
+                            $match = $selector->findBestCandidate($name, $constraint);
+                        }
+                        $matches = false !== $match ? [$match] : [];
+                    } elseif (PlatformRepository::isPlatformPackage($name)) {
+                    } else {
+                        // the pool only depends on the target name, so reuse it across
+                        // links with different constraints
+                        $poolsByName[$name] ??= $repositorySet->createPoolForPackage($name);
+                        $matches = $poolsByName[$name]->whatProvides($name, $link->getConstraint());
+                    }
+                } catch (\Exception $exception) {
+                    $this->skipError($exception);
                 }
 
                 if (0 === \count($matches)) {
                     $this->output->writeln('<error>The ' . $name . ' ' . $link->getPrettyConstraint() . ' requirement did not match any package</error>');
+                    // with a repositories filter, root requirements served by the other repositories cannot match;
+                    // with require-all, the root links are not the config's "require" but one per package of each
+                    // composer repository, which may have no version allowed by the minimum stability
+                    if ($isRoot && !$this->requireAll && !$this->hasRepositoriesFilter() && !PlatformRepository::isPlatformPackage($name)) {
+                        $this->unmatchedRootRequirements[] = $name . ' ' . $link->getPrettyConstraint();
+                    }
                 }
             }
 
@@ -797,6 +1013,14 @@ class PackageSelection
                 // skip aliases
                 if ($package instanceof AliasPackage) {
                     $package = $package->getAliasOf();
+                }
+
+                if (null !== $blacklistPool && $package instanceof BasePackage && $this->isPackageBlacklisted($package, $blacklistPool, $versionParser)) {
+                    if ($verbose) {
+                        $this->output->writeln('Blacklisted ' . $package->getPrettyName() . ' (' . $package->getPrettyVersion() . ')');
+                    }
+
+                    continue;
                 }
 
                 $uniqueName = $package->getUniqueName();
@@ -861,9 +1085,11 @@ class PackageSelection
             $repositoryManager = $composer->getRepositoryManager();
 
             foreach ($this->depRepositories as $index => $config) {
-                $name = \is_int($index) && isset($config['url']) ? $config['url'] : $index;
-                $type = $config['type'] ?? '';
-                $repositories[$index] = $repositoryManager->createRepository($type, $config, $name);
+                if (!isset($config['type'])) {
+                    continue;
+                }
+                $name = \is_int($index) && isset($config['url']) ? $config['url'] : (string) $index;
+                $repositories[$index] = $repositoryManager->createRepository($config['type'], $config, $name);
             }
         }
 
@@ -951,18 +1177,31 @@ class PackageSelection
         return array_filter(
             $repositories,
             static function ($repository) use ($packages) {
-                if (!($repository instanceof ConfigurableRepositoryInterface)) {
-                    return false;
+                if ($repository instanceof ConfigurableRepositoryInterface) {
+                    $config = $repository->getRepoConfig();
+
+                    // We need name to be set on repo config as it would otherwise be too slow on remote repos (VCS, ..)
+                    if (isset($config['name']) && in_array($config['name'], $packages, true)) {
+                        return true;
+                    }
                 }
 
-                $config = $repository->getRepoConfig();
-
-                // We need name to be set on repo config as it would otherwise be too slow on remote repos (VCS, ..)
-                if (!isset($config['name']) || !in_array($config['name'], $packages, true)) {
-                    return false;
+                // "artifact", "path" and "package" repositories resolve their whole
+                // package list from the local filesystem or from the Satis config
+                // itself, so matching the names they really provide costs no network
+                // round trip and needs no "name" in the repository config.
+                if ($repository instanceof ArtifactRepository
+                    || $repository instanceof PathRepository
+                    || $repository instanceof PackageRepository
+                ) {
+                    foreach ($repository->getPackages() as $package) {
+                        if (in_array($package->getName(), $packages, true)) {
+                            return true;
+                        }
+                    }
                 }
 
-                return true;
+                return false;
             }
         );
     }
