@@ -82,13 +82,13 @@ class AddCommand extends BaseCommand
         }
 
         foreach ($config['repositories'] as $repository) {
-            if (isset($repository['url']) && $repository['url'] == $repositoryUrl) {
+            if (isset($repository['url']) && $repository['url'] === $repositoryUrl) {
                 $output->writeln('<error>Repository url already added to the file</error>');
 
                 return 4;
             }
 
-            if (isset($repository['name']) && $repository['name'] == $repositoryName) {
+            if (isset($repository['name']) && $repository['name'] === $repositoryName) {
                 $output->writeln('<error>Repository name already added to the file</error>');
 
                 return 5;
@@ -116,19 +116,23 @@ class AddCommand extends BaseCommand
 
     protected function isRepositoryValid(string $repositoryUrl, string $type): bool
     {
-        $io = new NullIO();
-        $config = Factory::createConfig();
-        $io->loadConfiguration($config);
-        $downloader = new HttpDownloader($io, $config);
-        $repository = new VcsRepository(['url' => $repositoryUrl, 'type' => $type], $io, $config, $downloader);
+        try {
+            $io = new NullIO();
+            $config = Factory::createConfig();
+            $io->loadConfiguration($config);
+            $downloader = new HttpDownloader($io, $config);
+            $repository = new VcsRepository(['url' => $repositoryUrl, 'type' => $type], $io, $config, $downloader);
 
-        $driver = $repository->getDriver();
-        if (is_null($driver)) {
+            $driver = $repository->getDriver();
+            if (is_null($driver)) {
+                return false;
+            }
+
+            $information = $driver->getComposerInformation($driver->getRootIdentifier());
+
+            return isset($information['name']) && is_string($information['name']);
+        } catch (\Exception) {
             return false;
         }
-
-        $information = $driver->getComposerInformation($driver->getRootIdentifier());
-
-        return isset($information['name']) && is_string($information['name']);
     }
 }

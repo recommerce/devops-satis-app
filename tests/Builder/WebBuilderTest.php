@@ -15,6 +15,7 @@ namespace Composer\Test\Satis;
 
 use Composer\Package\Package;
 use Composer\Satis\Builder\WebBuilder;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Console\Output\NullOutput;
 use Twig\Environment;
@@ -36,7 +37,7 @@ class WebBuilderTest extends TestCase
     /**
      * @return array<string, mixed>
      */
-    public function dataGetDescSortedVersions(): array
+    public static function dataGetDescSortedVersions(): array
     {
         $data = [];
 
@@ -68,7 +69,6 @@ class WebBuilderTest extends TestCase
 
         $reflection = new \ReflectionClass($this->webBuilder);
         $method = $reflection->getMethod('getTwigEnvironment');
-        $method->setAccessible(true);
 
         self::assertSame($twig, $method->invoke($this->webBuilder));
     }
@@ -77,7 +77,6 @@ class WebBuilderTest extends TestCase
     {
         $reflection = new \ReflectionClass($this->webBuilder);
         $method = $reflection->getMethod('getTwigEnvironment');
-        $method->setAccessible(true);
 
         self::assertInstanceOf('\Twig\Environment', $method->invoke($this->webBuilder));
     }
@@ -90,7 +89,6 @@ class WebBuilderTest extends TestCase
         $this->webBuilder = new WebBuilder(new NullOutput(), 'build', $config, false);
         $reflection = new \ReflectionClass($this->webBuilder);
         $method = $reflection->getMethod('getTwigTemplate');
-        $method->setAccessible(true);
 
         self::assertSame('foo.twig', $method->invoke($this->webBuilder));
     }
@@ -99,22 +97,19 @@ class WebBuilderTest extends TestCase
     {
         $reflection = new \ReflectionClass($this->webBuilder);
         $method = $reflection->getMethod('getTwigTemplate');
-        $method->setAccessible(true);
 
         self::assertSame('index.html.twig', $method->invoke($this->webBuilder));
     }
 
     /**
-     * @dataProvider dataGetDescSortedVersions
-     *
      * @param string[] $expected
      * @param array<string, mixed> $packages
      */
+    #[DataProvider('dataGetDescSortedVersions')]
     public function testGetDescSortedVersions(array $expected, array $packages): void
     {
         $reflection = new \ReflectionClass(get_class($this->webBuilder));
         $method = $reflection->getMethod('getDescSortedVersions');
-        $method->setAccessible(true);
 
         self::assertEquals($expected, $method->invokeArgs($this->webBuilder, $packages));
     }
@@ -122,7 +117,7 @@ class WebBuilderTest extends TestCase
     /**
      * @return array<string, mixed>
      */
-    public function dataGetHighestVersion(): array
+    public static function dataGetHighestVersion(): array
     {
         $data = [];
 
@@ -142,15 +137,13 @@ class WebBuilderTest extends TestCase
     }
 
     /**
-     * @dataProvider dataGetHighestVersion
-     *
      * @param array<string, mixed> $packages
      */
+    #[DataProvider('dataGetHighestVersion')]
     public function testGetHighestVersion(Package $expected, array $packages): void
     {
         $reflection = new \ReflectionClass(get_class($this->webBuilder));
         $method = $reflection->getMethod('getHighestVersion');
-        $method->setAccessible(true);
 
         self::assertEquals($expected, $method->invokeArgs($this->webBuilder, $packages));
     }
@@ -158,7 +151,7 @@ class WebBuilderTest extends TestCase
     /**
      * @return array<string, mixed>
      */
-    public function dataGroupPackagesByName(): array
+    public static function dataGroupPackagesByName(): array
     {
         $data = [];
 
@@ -187,16 +180,14 @@ class WebBuilderTest extends TestCase
     }
 
     /**
-     * @dataProvider dataGroupPackagesByName
-     *
      * @param string[] $expected
      * @param array<string, mixed> $packages
      */
+    #[DataProvider('dataGroupPackagesByName')]
     public function testGroupPackagesByName(array $expected, array $packages): void
     {
         $reflection = new \ReflectionClass(get_class($this->webBuilder));
         $method = $reflection->getMethod('groupPackagesByName');
-        $method->setAccessible(true);
 
         self::assertEquals($expected, $method->invokeArgs($this->webBuilder, $packages));
     }

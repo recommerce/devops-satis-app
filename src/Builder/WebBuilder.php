@@ -20,6 +20,7 @@ use Twig\Environment;
 use Twig\Extension\DebugExtension;
 use Twig\Extra\Html\HtmlExtension;
 use Twig\Loader\FilesystemLoader;
+use Twig\TwigFilter;
 
 class WebBuilder extends Builder
 {
@@ -98,6 +99,7 @@ class WebBuilder extends Builder
 
             $this->twig = new Environment($loader, $options);
             $this->twig->addExtension(new HtmlExtension());
+            $this->twig->addFilter(new TwigFilter('browser_dist_url', [self::class, 'getBrowserDistUrl']));
 
             if (false !== getenv('SATIS_TWIG_DEBUG')) {
                 $this->twig->addExtension(new DebugExtension());
@@ -105,6 +107,29 @@ class WebBuilder extends Builder
         }
 
         return $this->twig;
+    }
+
+    /**
+     * Rewrites GitHub API zipball URLs, which return a 404 in a browser for
+     * private repositories, to archive URLs that work with a browser session.
+     */
+    public static function getBrowserDistUrl(?string $distUrl): ?string
+    {
+        if (null === $distUrl) {
+            return null;
+        }
+
+        return preg_replace(
+            [
+                '{^https://api\.github\.com/repos/([^/]+)/([^/]+)/zipball/([^/?#]+)$}',
+                '{^https://([^/]+)/api/v3/repos/([^/]+)/([^/]+)/zipball/([^/?#]+)$}',
+            ],
+            [
+                'https://github.com/$1/$2/archive/$3.zip',
+                'https://$1/$2/$3/archive/$4.zip',
+            ],
+            $distUrl,
+        );
     }
 
     private function getTwigTemplate(): string
@@ -150,11 +175,12 @@ class WebBuilder extends Builder
         $mappedPackages = [];
         foreach ($groupedPackages as $name => $packages) {
             $highest = $this->getHighestVersion($packages);
+            $reference = $this->getDefaultBranch($packages) ?? $highest;
 
             $mappedPackages[$name] = [
                 'highest' => $highest,
-                'abandoned' => $highest instanceof CompletePackageInterface ? $highest->isAbandoned() : false,
-                'replacement' => $highest instanceof CompletePackageInterface ? $highest->getReplacementPackage() : null,
+                'abandoned' => $reference instanceof CompletePackageInterface ? $reference->isAbandoned() : false,
+                'replacement' => $reference instanceof CompletePackageInterface ? $reference->getReplacementPackage() : null,
                 'versions' => $this->getDescSortedVersions($packages),
             ];
         }
@@ -197,6 +223,22 @@ class WebBuilder extends Builder
         }
 
         return $highestVersion;
+    }
+
+    /**
+     * Gets the default branch version of packages, if there is one.
+     *
+     * @param PackageInterface[] $packages List of packages to dump
+     */
+    private function getDefaultBranch(array $packages): ?PackageInterface
+    {
+        foreach ($packages as $package) {
+            if ($package->isDefaultBranch()) {
+                return $package;
+            }
+        }
+
+        return null;
     }
 
     /**

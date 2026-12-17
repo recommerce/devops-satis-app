@@ -16,6 +16,7 @@ namespace Composer\Satis\Console\Command;
 use Composer\Command\BaseCommand;
 use Composer\Json\JsonFile;
 use Composer\Satis\PackageSelection\PackageSelection;
+use Composer\Util\Filesystem;
 use Symfony\Component\Console\Input\InputArgument;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Output\OutputInterface;
@@ -38,7 +39,7 @@ class PurgeCommand extends BaseCommand
                 <<<'EOT'
                 The <info>purge</info> command deletes useless archive files, depending
                 on given json file (satis.json is used by default) and the
-                newest json file in the include directory of the given output-dir.
+                packages of the last build in the given output-dir.
 
                 In your satis.json (or other name you give), you must define
                 "archive" argument. You also need to define "homepage" argument or "SATIS_HOMEPAGE" environment variable if you don't use archive "prefix-url" argument.
@@ -112,6 +113,15 @@ class PurgeCommand extends BaseCommand
             return 0;
         }
 
+        if (0 === count($packages)) {
+            $output->writeln(sprintf(
+                '<error>No packages found in the last build in %s, so every archive would be considered unreferenced. Nothing was removed.</error>',
+                $outputDir
+            ));
+
+            return 1;
+        }
+
         /** @var SplFileInfo[] $unreferenced */
         $unreferenced = [];
         foreach ($finder as $currentFile) {
@@ -127,9 +137,24 @@ class PurgeCommand extends BaseCommand
             return 0;
         }
 
+        $filesystem = new Filesystem();
         foreach ($unreferenced as $currentFile) {
             if (!$dryRun) {
-                unlink($currentFile->getPathname());
+                try {
+                    $filesystem->unlink($currentFile->getPathname());
+                } catch (\RuntimeException $exception) {
+                    // Another process, e.g. a concurrent build or purge, may have removed the archive already.
+                    if (file_exists($currentFile->getPathname())) {
+                        throw $exception;
+                    }
+
+                    $output->writeln(sprintf(
+                        '<warning>Skipped missing archive</warning>: <comment>%s</comment>',
+                        $currentFile->getRelativePathname()
+                    ));
+
+                    continue;
+                }
             }
 
             $output->writeln(sprintf(
@@ -166,7 +191,7 @@ class PurgeCommand extends BaseCommand
             if (is_dir($path)
                 && $depth > 0
                 && $this->removeEmptyDirectories($output, $path, $depth - 1)
-                && rmdir($path)
+                && @rmdir($path)
             ) {
                 $output->writeln(sprintf('<info>Removed empty directory</info>: <comment>%s</comment>', $path));
             } else {
